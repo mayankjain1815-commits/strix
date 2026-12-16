@@ -180,11 +180,31 @@ def _postman_request_url(url: Any, variables: dict[str, str]) -> str:
     elif isinstance(url, dict):
         raw = str(url.get("raw", ""))
         if not raw:
-            host = url.get("host")
-            raw = ".".join(str(h) for h in host) if isinstance(host, list) else str(host or "")
+            raw = _structured_postman_url(url)
     else:
         return ""
     return _resolve_postman_vars(raw, variables)
+
+
+def _structured_postman_url(url: dict[str, Any]) -> str:
+    """Rebuild a URL from Postman structured fields when ``raw`` is missing."""
+    host = url.get("host")
+    host_str = ".".join(str(h) for h in host) if isinstance(host, list) else str(host or "")
+    if not host_str:
+        return ""
+    protocol = str(url.get("protocol", "")).strip()
+    if not protocol:
+        return host_str
+    port = url.get("port")
+    port_str = f":{port}" if port not in (None, "") else ""
+    path = url.get("path")
+    if isinstance(path, list):
+        path_str = "/".join(str(p) for p in path)
+    else:
+        path_str = str(path or "")
+    path_str = path_str.lstrip("/")
+    base = f"{protocol}://{host_str}{port_str}"
+    return f"{base}/{path_str}" if path_str else base
 
 
 def _walk_postman_hosts(

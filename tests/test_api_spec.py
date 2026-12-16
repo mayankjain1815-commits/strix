@@ -180,6 +180,26 @@ def test_postman_base_urls_from_request_hosts() -> None:
     assert spec_base_urls(POSTMAN_JSON) == ["https://petstore.test"]
 
 
+def test_postman_structured_url_without_raw_yields_base_url() -> None:
+    raw = {
+        "info": {"_postman_id": "s-1", "name": "Structured"},
+        "item": [
+            {
+                "name": "List users",
+                "request": {
+                    "method": "GET",
+                    "url": {
+                        "protocol": "https",
+                        "host": ["api", "example", "com"],
+                        "path": ["v1", "users"],
+                    },
+                },
+            }
+        ],
+    }
+    assert spec_base_urls(raw) == ["https://api.example.com"]
+
+
 def test_spec_base_urls_rejects_unrecognized() -> None:
     with pytest.raises(SpecParseError):
         spec_base_urls({"foo": 1})
