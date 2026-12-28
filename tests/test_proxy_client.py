@@ -9,9 +9,12 @@ call at a time against the shared client.
 from __future__ import annotations
 
 import asyncio
+import json
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from agents.tool_context import ToolContext
 
 from strix.tools.proxy import caido_api, tools
 
@@ -207,3 +210,129 @@ def test_ctx_client_returns_client_when_present() -> None:
 def test_ctx_client_returns_none_without_client() -> None:
     assert tools._ctx_client(cast("Any", _Ctx({}))) is None
     assert tools._ctx_client(cast("Any", _Ctx(None))) is None
+
+
+def _components(raw: str) -> dict[str, Any]:
+    return caido_api.parse_raw_request(raw)
+
+
+def _emit(modified: dict[str, Any]) -> bytes:
+    _conn, raw = caido_api.build_raw_request(
+        method=modified["method"],
+        url=modified["url"],
+        headers=modified["headers"],
+        body=modified["body"],
+    )
+    return raw
+
+
+def test_apply_modifications_replaces_header_with_different_casing() -> None:
+    # HTTP field names are case-insensitive (RFC 9110 5.1): overlaying lowercase
+    # "authorization" over a captured "Authorization" must replace its value,
+    # not emit two Authorization headers on the wire.
+    components = _components(
+        "POST /login HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Authorization: Bearer old-credential\r\n"
+        "\r\n"
+        "user=bob"
+    )
+    full_url = caido_api.full_url_from_components(
+        SimpleNamespace(is_tls=False, host="example.com", port=80), components, {}
+    )
+    modified = caido_api.apply_modifications(
+        components, {"headers": {"authorization": "Bearer new-credential"}}, full_url
+    )
+    wire = _emit(modified)
+    assert _headers_named(wire, "Authorization") == ["Bearer new-credential"]
+    assert b"old-credential" not in wire
+
+
+def test_apply_modifications_keeps_unmodified_headers() -> None:
+    components = _components("GET / HTTP/1.1\r\nHost: example.com\r\nX-Request-Id: 123\r\n\r\n")
+    full_url = caido_api.full_url_from_components(
+        SimpleNamespace(is_tls=False, host="example.com", port=80), components, {}
+    )
+    modified = caido_api.apply_modifications(components, {"headers": {"x-new": "yes"}}, full_url)
+    wire = _emit(modified)
+    assert _headers_named(wire, "X-Request-Id") == ["123"]
+    assert _headers_named(wire, "x-new") == ["yes"]
+
+
+def test_apply_modifications_merges_cookies_with_lowercase_cookie_header() -> None:
+    # HTTP/2 captures carry lowercase header names; a cookie overlay must update
+    # the existing cookie header in place rather than send two Cookie headers.
+    components = _components(
+        "GET / HTTP/1.1\r\nhost: example.com\r\ncookie: session=old; theme=dark\r\n\r\n"
+    )
+    full_url = caido_api.full_url_from_components(
+        SimpleNamespace(is_tls=False, host="example.com", port=80), components, {}
+    )
+    modified = caido_api.apply_modifications(components, {"cookies": {"session": "new"}}, full_url)
+    cookie_headers = _headers_named(_emit(modified), "Cookie")
+    assert cookie_headers == ["session=new; theme=dark"]
+
+
+def test_full_url_uses_lowercase_host_header_with_port() -> None:
+    components = _components("GET /login HTTP/1.1\r\nhost: example.com:8080\r\n\r\n")
+    original = SimpleNamespace(is_tls=False, host="example.com", port=8080)
+    assert caido_api.full_url_from_components(original, components, {}) == (
+        "http://example.com:8080/login"
+    )
+
+
+async def test_repeat_request_replaces_authorization_case_insensitively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = (
+        b"POST /login HTTP/1.1\r\n"
+        b"Host: example.com\r\n"
+        b"Authorization: Bearer old-credential\r\n"
+        b"\r\n"
+        b"user=bob"
+    )
+    original = SimpleNamespace(
+        id="1",
+        host="example.com",
+        port=80,
+        is_tls=False,
+        raw=raw,
+    )
+    captured_wire: list[bytes] = []
+
+    async def _fake_get(_client: Any, _request_id: str, part: str = "request") -> Any:
+        assert part == "request"
+        return SimpleNamespace(request=original)
+
+    async def _fake_send(_client: Any, *, raw: bytes, connection: Any) -> dict[str, Any]:
+        assert (connection.host, connection.port) == ("example.com", 80)
+        captured_wire.append(raw)
+        return {
+            "status": "DONE",
+            "session_id": "s1",
+            "elapsed_ms": 1,
+            "response_raw": b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            "error": None,
+        }
+
+    monkeypatch.setattr(caido_api, "get_request_with_client", _fake_get)
+    monkeypatch.setattr(caido_api, "replay_send_raw", _fake_send)
+
+    ctx = ToolContext(
+        context={"caido_client": object()},
+        tool_name="repeat_request",
+        tool_call_id="call-1",
+        tool_arguments="{}",
+    )
+    result = await tools.repeat_request.on_invoke_tool(
+        ctx,
+        json.dumps(
+            {
+                "request_id": "1",
+                "modifications": {"headers": {"authorization": "Bearer new-credential"}},
+            }
+        ),
+    )
+    assert json.loads(result)["success"] is True
+    assert len(captured_wire) == 1
+    assert _headers_named(captured_wire[0], "Authorization") == ["Bearer new-credential"]
