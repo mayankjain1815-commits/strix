@@ -276,6 +276,27 @@ def parse_raw_request(raw_content: str) -> dict[str, Any]:
     return {"method": method, "url_path": url_path, "headers": parsed_headers, "body": body}
 
 
+def _get_header(headers: dict[str, Any], name: str) -> Any:
+    """Look up an HTTP header case-insensitively (RFC 9110 section 5.1)."""
+    lowered = name.lower()
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == lowered:
+            return value
+    return None
+
+
+def _set_header(headers: dict[str, Any], name: str, value: Any) -> None:
+    """Set a header without leaving behind another casing of the same field."""
+    lowered = name.lower()
+    matches = [key for key in headers if isinstance(key, str) and key.lower() == lowered]
+    if matches:
+        headers[matches[0]] = value
+        for duplicate in matches[1:]:
+            del headers[duplicate]
+    else:
+        headers[name] = value
+
+
 def full_url_from_components(
     original: Any,
     components: dict[str, Any],
@@ -284,7 +305,7 @@ def full_url_from_components(
     if "url" in modifications:
         return str(modifications["url"])
     headers = components["headers"]
-    host_header = headers.get("Host") or original.host
+    host_header = _get_header(headers, "Host") or original.host
     scheme = "https" if original.is_tls else "http"
     return f"{scheme}://{host_header}{components['url_path']}"
 
@@ -304,18 +325,20 @@ def apply_modifications(
         existing.update(modifications["params"])
         final_url = urlunparse(parsed._replace(query=urlencode(existing)))
     if "headers" in modifications:
-        headers.update(modifications["headers"])
+        for name, value in modifications["headers"].items():
+            _set_header(headers, name, value)
     if "body" in modifications:
         body = modifications["body"]
     if "cookies" in modifications:
         cookies: dict[str, str] = {}
-        if headers.get("Cookie"):
-            for cookie in headers["Cookie"].split(";"):
+        cookie_header = _get_header(headers, "Cookie")
+        if cookie_header:
+            for cookie in cookie_header.split(";"):
                 if "=" in cookie:
                     k, v = cookie.split("=", 1)
                     cookies[k.strip()] = v.strip()
         cookies.update(modifications["cookies"])
-        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        _set_header(headers, "Cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()))
 
     return {
         "method": components["method"],
